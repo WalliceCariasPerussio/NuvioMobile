@@ -17,13 +17,13 @@ concurrency:
 jobs:
   build:
     name: Build unsigned full Release IPA
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     outputs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       GRADLE_OPTS: -Dfile.encoding=UTF-8
       IOS_CONFIGURATION: Release
       KOTLIN_DAEMON_JVMARGS: -Xmx2048M
@@ -140,10 +140,7 @@ jobs:
             git log -1 --format='%s'
           } > "${RUNNER_TEMP}/release-notes.md"
 
-          # A re-run keeps the run number, so it would collide with its own earlier release.
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes
-          fi
+          # Keep previous releases intact. Start a fresh run to generate a new build number.
           gh release create "${TAG}" "${ipa_path}" \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
@@ -160,7 +157,7 @@ jobs:
           download_url="$(jq -r --arg name "${ipa_name}" '.assets[] | select(.name == $name) | .browser_download_url' "${release_json}")"
           release_date="$(jq -r '.published_at // empty' "${release_json}")"
 
-          jq '.name = "Nuvio (fork)" | .news = [] | .apps[0].versions = []' store.json > "${RUNNER_TEMP}/template.json"
+          jq '.name = "Nuvio (fork)" | .apps[0].name = "Nuvio (fork)" | .news = [] | .apps[0].versions = []' store.json > "${RUNNER_TEMP}/template.json"
           mkdir -p sideload-source
           python3 scripts/update-store-source.py \
             --source "${RUNNER_TEMP}/template.json" \
@@ -171,20 +168,10 @@ jobs:
             --download-url "${download_url}" \
             --output sideload-source/store.json
 
-      - name: Push sideload branch
-        working-directory: sideload-source
+      - name: Update fork source without rewriting history
         run: |
-          git init -q -b sideload
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add store.json
-          git commit -q -m "Sideload source: ${VERSION} (${BUILD})"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/sideload
-
-      - name: Delete old fork IPA releases
-        run: |
-          gh release list --repo "${GITHUB_REPOSITORY}" --limit 1000 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("ios-"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
-            | while read -r old_tag; do
-                gh release delete "${old_tag}" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes
-              done
+          file="repos/${GITHUB_REPOSITORY}/contents/store.json"
+          sha=$(gh api "$file?ref=sideload" --jq .sha)
+          base64 -w0 sideload-source/store.json | gh api "$file" --method PUT \
+            -f branch=sideload -f sha="$sha" -f message="Sideload source: ${VERSION} (${BUILD})" \
+            -F content=@- --silent
